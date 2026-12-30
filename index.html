@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Ma tier list d'albums</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101012;color:#f2f2f2;font:16px -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 12px calc(40px + env(safe-area-inset-bottom))}
+main{max-width:900px;margin:auto}
+h1{font-size:22px}
+button,input{font:inherit;border-radius:10px;border:1px solid #333;background:#1c1c20;color:#f2f2f2;padding:11px}
+button{cursor:pointer}
+.go{background:#1db954;border-color:#1db954;color:#000;font-weight:700}
+input{width:100%}
+nav{display:flex;gap:6px;margin-bottom:12px}
+nav button{flex:1}
+nav button.on{background:#f2f2f2;color:#000}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(105px,1fr));gap:10px;margin-top:12px}
+.card{background:none;border:0;padding:0;text-align:left;font-size:12px;min-width:0;position:relative}
+.card img,.tier img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;display:block;background:#222}
+.card b,.card span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card span{color:#999}
+.badge{position:absolute;top:4px;right:4px;background:#000d;border-radius:6px;padding:2px 6px;font-weight:700}
+.row{display:flex;gap:8px;margin-bottom:6px;background:#19191c;border-radius:8px;min-height:70px}
+.note{width:44px;flex:none;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:20px;color:#000;border-radius:8px 0 0 8px}
+.tier{display:flex;flex-wrap:wrap;gap:4px;padding:4px}
+.tier button{width:62px;padding:0;border:0;background:none}
+dialog{background:#17171a;color:inherit;border:1px solid #333;border-radius:16px;width:min(92vw,360px);text-align:center}
+dialog::backdrop{background:#000b}
+dialog img{width:60%;border-radius:8px}
+.notes{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:12px 0}
+.wide{width:100%;margin-top:6px}
+.muted{color:#999;font-size:14px}
+a{color:#1db954}
+code{word-break:break-all;background:#222;padding:2px 4px;border-radius:4px}
+li{margin-bottom:10px}
+</style>
+</head>
+<body>
+<main>
+<h1>Ma tier list d'albums</h1>
+<div id="app"></div>
+</main>
+<dialog id="dlg"></dialog>
+<script>
+const $=s=>document.querySelector(s);
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{alert("Impossible d'enregistrer (navigation privée ?)")}};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const REDIRECT=location.origin+location.pathname;
+const COLORS=['#777','#a66','#c66','#e66','#f87','#fa6','#fc5','#fe6','#cf6','#8f7','#1db954'];
+let albums=load('albums',{}),auth=load('auth',null),cid=load('cid',''),view='search',results=[],query='',offset=0,mode='search',seq=0;
+
+async function login(){
+  const v=[...crypto.getRandomValues(new Uint8Array(48))].map(b=>(b%36).toString(36)).join('');
+  const h=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v));
+  const c=btoa(String.fromCharCode(...new Uint8Array(h))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  const state=v.slice(0,16);
+  save('pkce',{v,state});
+  location.href='https://accounts.spotify.com/authorize?'+new URLSearchParams({client_id:cid,response_type:'code',redirect_uri:REDIRECT,code_challenge_method:'S256',code_challenge:c,scope:'user-library-read',state});
+}
+async function token(params){
+  const r=await fetch('https://accounts.spotify.com/api/token',{method:'POST',body:new URLSearchParams({client_id:cid,...params})});
+  const j=await r.json();
+  if(!r.ok){auth=null;save('auth',null);throw Error(j.error_description||j.error)}
+  auth={access:j.access_token,refresh:j.refresh_token||auth?.refresh,exp:Date.now()+(j.expires_in-60)*1000};
+  save('auth',auth);
+}
+async function api(path){
+  if(Date.now()>auth.exp)await token({grant_type:'refresh_token',refresh_token:auth.refresh});
+  const r=await fetch('https://api.spotify.com/v1'+path,{headers:{Authorization:'Bearer '+auth.access}});
+  if(!r.ok){
+    if(r.status===401){auth=null;save('auth',null);render()}
+    throw Error('Spotify a répondu '+r.status+(r.status===403?" : ajoute ton compte dans « User Management » de ton appli Spotify.":r.status===429?' : trop de demandes, attends un peu.':''));
+  }
+  return r.json();
+}
+const slim=a=>({id:a.id,name:a.name,artist:a.artists.map(x=>x.name).join(', '),year:(a.release_date||'').slice(0,4),img:a.images[1]?.url||a.images[0]?.url||''});
+
+async function fetchPage(reset){
+  const me=++seq;
+  if(reset){results=[];offset=0}
+  try{
+    let items,more;
+    if(mode==='search'){
+      const j=await api('/search?'+new URLSearchParams({q:query,type:'album',limit:10,offset}));
+      items=j.albums.items.filter(Boolean);more=!!j.albums.next;offset+=10;
+    }else{
+      const j=await api('/me/albums?limit=50&offset='+offset);
+      items=j.items.map(i=>i.album);more=!!j.next;offset+=50;
+    }
+    if(me!==seq)return;
+    results.push(...items.map(slim));
+    grid(more);
+  }catch(e){if(me===seq&&$('#more'))$('#more').textContent=e.message}
+}
+const card=a=>`<button class="card" data-id="${esc(a.id)}"><img src="${esc(a.img)}" alt="" loading="lazy">${albums[a.id]?`<i class="badge">${albums[a.id].note}</i>`:''}<b>${esc(a.name)}</b><span>${esc(a.artist)}</span></button>`;
+function grid(more){
+  if(!$('#grid'))return;
+  $('#grid').innerHTML=results.map(card).join('');
+  $('#more').innerHTML=more?'<button class="wide" id="next">Voir plus</button>':results.length?'':'Aucun album trouvé.';
+  if(more)$('#next').onclick=()=>fetchPage(false);
+  bind($('#grid'),results);
+}
+function bind(root,list){root.querySelectorAll('[data-id]').forEach(b=>b.onclick=()=>rate(list.find(a=>a.id===b.dataset.id)||albums[b.dataset.id]))}
+
+function rate(a){
+  const d=$('#dlg'),cur=albums[a.id]?.note;
+  d.innerHTML=`<img src="${esc(a.img)}" alt=""><h3>${esc(a.name)}</h3><div class="muted">${esc(a.artist)} · ${esc(a.year)}</div>
+  <div class="notes">${[...Array(11).keys()].map(n=>`<button data-n="${n}" class="${n===cur?'go':''}">${n}</button>`).join('')}</div>
+  <p><a href="https://open.spotify.com/album/${esc(a.id)}" target="_blank" rel="noopener">Écouter sur Spotify</a></p>
+  ${cur!==undefined?'<button class="wide" id="del">Retirer de ma liste</button>':''}<button class="wide" id="close">Fermer</button>`;
+  d.querySelectorAll('[data-n]').forEach(b=>b.onclick=()=>{albums[a.id]={id:a.id,name:a.name,artist:a.artist,year:a.year,img:a.img,note:+b.dataset.n};done()});
+  if($('#del'))$('#del').onclick=()=>{if(confirm('Retirer cet album ?')){delete albums[a.id];done()}};
+  $('#close').onclick=()=>d.close();
+  d.showModal();
+  function done(){save('albums',albums);d.close();view==='tier'?render():document.querySelectorAll('#grid [data-id]').forEach(el=>{el.querySelector('.badge')?.remove();const x=albums[el.dataset.id];if(x)el.insertAdjacentHTML('beforeend',`<i class="badge">${x.note}</i>`)})}
+}
+
+function asText(){
+  const l=Object.values(albums).sort((a,b)=>b.note-a.note||a.artist.localeCompare(b.artist));
+  return 'Voici mes notes d\'albums, conseille-moi des albums que je n\'ai pas encore notés :\n'+l.map(a=>`${a.note}/10 - ${a.artist} - ${a.name} (${a.year})`).join('\n');
+}
+async function copy(t){try{await navigator.clipboard.writeText(t);alert('Copié !')}catch{prompt('Copie ce texte :',t)}}
+
+function setup(){
+  $('#app').innerHTML=`<p>À faire une seule fois :</p><ol>
+  <li>Ouvre <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a>, connecte-toi, puis <b>Create app</b>.</li>
+  <li>Nom et description : ce que tu veux.</li>
+  <li>Dans <b>Redirect URIs</b>, colle exactement : <code>${esc(REDIRECT)}</code> <button id="cp">Copier</button></li>
+  <li>Coche <b>Web API</b>, accepte les conditions, enregistre.</li>
+  <li>Copie le <b>Client ID</b> (pas le secret) et colle-le ici.</li></ol>
+  <input id="cid" placeholder="Client ID" autocomplete="off" autocapitalize="off" value="${esc(cid)}">
+  <button class="go wide" id="log">Connecter mon Spotify</button>`;
+  $('#cp').onclick=()=>copy(REDIRECT);
+  $('#log').onclick=()=>{cid=$('#cid').value.trim();if(!cid)return alert('Colle d\'abord ton Client ID.');save('cid',cid);login()};
+}
+
+function render(){
+  seq++;
+  const n=Object.keys(albums).length;
+  if(!auth&&!n)return setup();
+  const tab=(k,t)=>`<button data-v="${k}" class="${view===k?'on':''}">${t}</button>`;
+  $('#app').innerHTML=`<nav>${tab('search','Chercher')}${tab('tier','Tier list ('+n+')')}</nav><div id="body"></div>`;
+  document.querySelectorAll('[data-v]').forEach(b=>b.onclick=()=>{view=b.dataset.v;render()});
+  const body=$('#body');
+  if(view==='search'){
+    if(!auth){body.innerHTML='<button class="go wide" id="re">Reconnecter Spotify</button>';$('#re').onclick=login;return}
+    body.innerHTML=`<form id="f"><input id="q" type="search" placeholder="Album ou artiste" value="${esc(query)}"></form><button class="wide" id="lib">Mes albums enregistrés sur Spotify</button><div class="grid" id="grid"></div><p class="muted" id="more"></p>`;
+    $('#f').onsubmit=e=>{e.preventDefault();query=$('#q').value.trim();if(query){mode='search';$('#q').blur();fetchPage(true)}};
+    $('#lib').onclick=()=>{mode='lib';fetchPage(true)};
+    if(results.length){$('#grid').innerHTML=results.map(card).join('');bind($('#grid'),results)}
+  }else{
+    const all=Object.values(albums);
+    body.innerHTML=[10,9,8,7,6,5,4,3,2,1,0].filter(k=>all.some(a=>a.note===k)).map(k=>`<div class="row"><div class="note" style="background:${COLORS[k]}">${k}</div><div class="tier">${all.filter(a=>a.note===k).map(a=>`<button data-id="${esc(a.id)}" title="${esc(a.artist+' - '+a.name)}"><img src="${esc(a.img)}" alt="${esc(a.name)}"></button>`).join('')}</div></div>`).join('')||'<p class="muted">Note ton premier album.</p>';
+    bind(body,all);
+    body.insertAdjacentHTML('beforeend','<button class="go wide" id="txt">Copier ma liste pour Claude</button><button class="wide" id="exp">Copier une sauvegarde</button><button class="wide" id="imp">Restaurer une sauvegarde</button>');
+    $('#txt').onclick=()=>copy(asText());
+    $('#exp').onclick=()=>copy(JSON.stringify(albums));
+    $('#imp').onclick=()=>{const t=prompt('Colle ta sauvegarde :');if(!t)return;try{const o=JSON.parse(t);for(const a of Object.values(o))if(typeof a.id==='string'&&typeof a.name==='string'&&typeof a.artist==='string'&&Number.isInteger(a.note)&&a.note>=0&&a.note<=10)albums[a.id]=a;save('albums',albums);render()}catch{alert('Sauvegarde illisible.')}};
+  }
+}
+
+(async()=>{
+  const p=new URLSearchParams(location.search),pk=load('pkce',null);
+  if(p.has('code')||p.has('error')){
+    history.replaceState(null,'',REDIRECT);
+    if(p.has('code')&&pk&&p.get('state')===pk.state){
+      try{await token({grant_type:'authorization_code',code:p.get('code'),redirect_uri:REDIRECT,code_verifier:pk.v})}catch(e){alert('Connexion ratée : '+e.message)}
+    }else alert('Connexion Spotify annulée.');
+  }
+  render();
+})();
+</script>
+</body>
+</html>
